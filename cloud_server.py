@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""
+TT精灵 云端音轨识别服务（Docker / Render 部署版）
+
+接口与本地组件保持一致：
+  GET  /health                - 健康检查
+  GET  /transcript/{videoId}  - 读取缓存的识别结果
+  POST /transcribe-upload     - 上传音视频并识别
+
+环境变量：
+  PORT            监听端口（Render 会自动注入，默认 8765）
+  HOST            监听地址（默认 0.0.0.0）
+  WHISPER_MODEL   模型名称（默认 base）
+  CACHE_DIR       缓存目录（默认 /tmp/ttsprite-asr）
+"""
+
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+PORT = int(os.environ.get("PORT", "8765"))
+HOST = os.environ.get("HOST", "0.0.0.0")
+MODEL_NAME = os.environ.get("WHISPER_MODEL", "base")
+CACHE_DIR = os.environ.get("CACHE_DIR", os.path.join(tempfile.gettempdir(), "ttsprite-asr"))
+CACHE_DB = os.path.join(CACHE_DIR, "transcripts.db")
+MAX_UPLOAD_BYTES = 150 * 1024 * 1024
+
+_model = None
+_model_lock = threading.Lock()
+_db_conn = None
+_db_lock = threading.Lock()
+
+
+def get_model():
+    global _model
+    if _model is not None:
+        return _model
+    with _model_lock:
+        if _model is None:
+            from faster_whisper import WhisperModel
+
+            print(f"正在加载 faster-whisper 模型: {MODEL_NAME} ...", flush=True)
+            _model = WhisperModel(
+                MODEL_NAME,
+                device="cpu",
+                compute_type="int8",
+                download_root=os.environ.get("HF_HOME") or None,
+            )
+            print("模型加载完成", flush=True)
+    return _model
+
+
+def init_db():
+    global _db_conn
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    _db_conn = sqlite3.connect(CACHE_DB, check_same_thread=False)
+    _db_conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS transcripts (
+            video_id TEXT PRIMARY KEY,
+            cues TEXT NOT NULL,
+            language TEXT,
+            model TEXT,
+            created_at INTEGER DEFAULT (strftime('%s','now'))
+        )
+        """
+    )
+    _db_conn.commit()
+
+
+def get_cached_transcript(video_id):
+    if _db_conn is None or not video_id:
+        return None
+    with _db_lock:
+        row = _db_conn.execute(
+            "SELECT cues, language, model FROM transcripts WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {"ok": True, "cues": json.loads(row[0]), "language": row[1], "model": row[2], "cached": True}
+
+
+def save_transcript(video_id, cues, language, model):
+    if _db_conn is None or not video_id:
+        return
+    with _db_lock:
+        _db_conn.execute(
+            "INSERT OR REPLACE INTO transcripts (video_id, cues, language, model) VALUES (?, ?, ?, ?)",
+            (video_id, json.dumps(cues, ensure_ascii=False), language, model),
+        )
+        _db_conn.commit()
+
+
+def transcribe_audio(audio_data, video_id):
+    model = get_model()
+
+    suffix = ".bin"
+    audio_path = os.path.join(CACHE_DIR, f"{video_id or 'upload'}{suffix}")
+    with open(audio_path, "wb") as handle:
+        handle.write(audio_data)
+
+    print(f"开始识别: videoId={video_id}, 大小={len(audio_data)} bytes", flush=True)
+    segments, info = model.transcribe(audio_path, beam_size=1, vad_filter=False)
+
+    cues = []
+    for segment in segments:
+        text = (segment.text or "").strip()
+        if not text:
+            continue
+        cues.append({"start": round(segment.start, 2), "end": round(segment.end, 2), "text": text})
+
+    language = getattr(info, "language", None) or "auto"
+
+    try:
+        os.remove(audio_path)
+    except OSError:
+        pass
+
+    save_transcript(video_id, cues, language, MODEL_NAME)
+    print(f"识别完成: {len(cues)} 段, 语言={language}", flush=True)
+    return {"ok": True, "cues": cues, "language": language, "model": MODEL_NAME, "videoId": video_id}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _send_json(self, code, data):
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Page-Url, X-Video-Id")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Page-Url, X-Video-Id")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+
+        if path in ("/", "/health"):
+            self._send_json(200, {"ok": True, "model": MODEL_NAME, "service": "tt-sprite-asr"})
+            return
+
+        if path.startswith("/transcript/"):
+            video_id = path[len("/transcript/"):]
+            cached = get_cached_transcript(video_id)
+            if cached:
+                self._send_json(200, cached)
+            else:
+                self._send_json(404, {"ok": False, "error": "未找到缓存"})
+            return
+
+        self._send_json(404, {"ok": False, "error": "未知路径"})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path.rstrip("/") != "/transcribe-upload":
+            self._send_json(404, {"ok": False, "error": "未知路径"})
+            return
+
+        content_length = int(self.headers.get("Content-Length", 0) or 0)
+        if content_length <= 0:
+            self._send_json(400, {"ok": False, "error": "请求体为空"})
+            return
+        if content_length > MAX_UPLOAD_BYTES:
+            self._send_json(413, {"ok": False, "error": "文件超过 150MB"})
+            return
+
+        video_id = (self.headers.get("X-Video-Id") or "").strip() or "unknown"
+        cached = get_cached_transcript(video_id)
+        if cached:
+            # 仍需把请求体读完，保持连接可复用。
+            self.rfile.read(content_length)
+            self._send_json(200, cached)
+            return
+
+        audio_data = self.rfile.read(content_length)
+        try:
+            result = transcribe_audio(audio_data, video_id)
+            self._send_json(200, result)
+        except Exception as error:  # noqa: BLE001
+            print(f"识别失败: {error}", flush=True)
+            self._send_json(500, {"ok": False, "error": str(error)})
+
+    def log_message(self, fmt, *args):
+        return
+
+
+def main():
+    init_db()
+    print(f"TT精灵云端音轨识别服务启动: {HOST}:{PORT}, 模型={MODEL_NAME}", flush=True)
+    get_model()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()
