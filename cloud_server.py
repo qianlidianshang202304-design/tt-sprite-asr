@@ -220,11 +220,19 @@ def start_self_ping():
     threading.Thread(target=loop, daemon=True).start()
 
 
+def start_model_warmup():
+    """启动后立即在后台加载模型，减少首次识别的等待时间。"""
+    if os.environ.get("WARM_MODEL_ON_START", "1") != "1":
+        return
+    threading.Thread(target=get_model, daemon=True).start()
+
+
 def main():
     init_db()
     print(f"TT精灵云端音轨识别服务启动: {HOST}:{PORT}, 模型={MODEL_NAME}", flush=True)
     start_self_ping()
-    # 模型在首次识别请求时加载，保证 /health 可以立即响应。
+    start_model_warmup()
+    # /health 立即响应，模型在后台加载完成后即可识别。
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     try:
         server.serve_forever()
