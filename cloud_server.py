@@ -36,6 +36,27 @@ GROQ_API_KEY = (os.environ.get("GROQ_API_KEY") or "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "whisper-large-v3-turbo")
 GROQ_ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MAX_BYTES = 24 * 1024 * 1024
+# Groq 返回的是语言全名，统一转成插件使用的二位语言码。
+LANGUAGE_ALIASES = {
+    "english": "en",
+    "spanish": "es",
+    "portuguese": "pt",
+    "french": "fr",
+    "german": "de",
+    "italian": "it",
+    "indonesian": "id",
+    "thai": "th",
+    "vietnamese": "vi",
+    "japanese": "ja",
+    "korean": "ko",
+    "chinese": "zh",
+    "russian": "ru",
+    "arabic": "ar",
+    "hindi": "hi",
+    "turkish": "tr",
+    "malay": "ms",
+    "tagalog": "tl",
+}
 
 _model = None
 _model_lock = threading.Lock()
@@ -134,10 +155,13 @@ def transcribe_with_groq(audio_data, video_id):
     if not cues and (payload.get("text") or "").strip():
         cues.append({"start": 0.0, "end": 0.0, "text": payload["text"].strip()})
 
+    raw_language = str(payload.get("language") or "").strip()
+    language = LANGUAGE_ALIASES.get(raw_language.lower(), raw_language) or "auto"
+
     return {
         "ok": True,
         "cues": cues,
-        "language": payload.get("language") or "auto",
+        "language": language,
         "model": GROQ_MODEL,
         "videoId": video_id,
     }
