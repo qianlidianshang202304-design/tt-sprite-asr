@@ -1,7 +1,8 @@
 FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
-    WHISPER_MODEL=base \
+    WHISPER_MODEL=tiny \
+    GROQ_MODEL=whisper-large-v3-turbo \
     HF_HOME=/models \
     CACHE_DIR=/tmp/ttsprite-asr
 

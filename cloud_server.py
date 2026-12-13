@@ -31,6 +31,12 @@ CACHE_DIR = os.environ.get("CACHE_DIR", os.path.join(tempfile.gettempdir(), "tts
 CACHE_DB = os.path.join(CACHE_DIR, "transcripts.db")
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
 
+# Groq 免费额度识别（速度秒级），配置 GROQ_API_KEY 后优先走这里。
+GROQ_API_KEY = (os.environ.get("GROQ_API_KEY") or "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "whisper-large-v3-turbo")
+GROQ_ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_MAX_BYTES = 24 * 1024 * 1024
+
 _model = None
 _model_lock = threading.Lock()
 _db_conn = None
@@ -98,7 +104,56 @@ def save_transcript(video_id, cues, language, model):
         _db_conn.commit()
 
 
+def transcribe_with_groq(audio_data, video_id):
+    """调用 Groq 的 whisper-large-v3-turbo，通常几秒内返回。"""
+    import requests
+
+    response = requests.post(
+        GROQ_ENDPOINT,
+        headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+        files={"file": (f"{video_id or 'upload'}.mp4", audio_data, "application/octet-stream")},
+        data={"model": GROQ_MODEL, "response_format": "verbose_json"},
+        timeout=180,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Groq 识别失败 (HTTP {response.status_code}): {response.text[:200]}")
+
+    payload = response.json()
+    cues = []
+    for segment in payload.get("segments") or []:
+        text = (segment.get("text") or "").strip()
+        if not text:
+            continue
+        cues.append(
+            {
+                "start": round(float(segment.get("start") or 0), 2),
+                "end": round(float(segment.get("end") or 0), 2),
+                "text": text,
+            }
+        )
+    if not cues and (payload.get("text") or "").strip():
+        cues.append({"start": 0.0, "end": 0.0, "text": payload["text"].strip()})
+
+    return {
+        "ok": True,
+        "cues": cues,
+        "language": payload.get("language") or "auto",
+        "model": GROQ_MODEL,
+        "videoId": video_id,
+    }
+
+
 def transcribe_audio(audio_data, video_id):
+    if GROQ_API_KEY and len(audio_data) <= GROQ_MAX_BYTES:
+        try:
+            print(f"Groq 识别开始: videoId={video_id}, 大小={len(audio_data)} bytes", flush=True)
+            result = transcribe_with_groq(audio_data, video_id)
+            save_transcript(video_id, result["cues"], result["language"], result["model"])
+            print(f"Groq 识别完成: {len(result['cues'])} 段", flush=True)
+            return result
+        except Exception as error:  # noqa: BLE001
+            print(f"Groq 识别失败，改用本地模型: {error}", flush=True)
+
     model = get_model()
 
     suffix = ".bin"
@@ -155,7 +210,15 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
 
         if path in ("/", "/health"):
-            self._send_json(200, {"ok": True, "model": MODEL_NAME, "service": "tt-sprite-asr"})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "model": MODEL_NAME,
+                    "groq": bool(GROQ_API_KEY),
+                    "service": "tt-sprite-asr",
+                },
+            )
             return
 
         if path.startswith("/transcript/"):
@@ -222,6 +285,9 @@ def start_self_ping():
 
 def start_model_warmup():
     """启动后立即在后台加载模型，减少首次识别的等待时间。"""
+    if GROQ_API_KEY:
+        # 已配置 Groq 时优先走云端识别，本地模型只在失败时按需加载，节省内存。
+        return
     if os.environ.get("WARM_MODEL_ON_START", "1") != "1":
         return
     threading.Thread(target=get_model, daemon=True).start()
