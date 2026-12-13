@@ -204,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     init_db()
     print(f"TT精灵云端音轨识别服务启动: {HOST}:{PORT}, 模型={MODEL_NAME}", flush=True)
-    get_model()
+    # 模型在首次识别请求时加载，保证 /health 可以立即响应。
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     try:
         server.serve_forever()
