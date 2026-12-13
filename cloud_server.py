@@ -19,6 +19,8 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -201,9 +203,27 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
+def start_self_ping():
+    """定时请求自身的公开地址，避免 Render 免费实例休眠导致插件首次请求失败。"""
+    base = (os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    if not base:
+        return
+
+    def loop():
+        while True:
+            time.sleep(600)
+            try:
+                urllib.request.urlopen(f"{base}/health", timeout=20).read()
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
 def main():
     init_db()
     print(f"TT精灵云端音轨识别服务启动: {HOST}:{PORT}, 模型={MODEL_NAME}", flush=True)
+    start_self_ping()
     # 模型在首次识别请求时加载，保证 /health 可以立即响应。
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     try:
